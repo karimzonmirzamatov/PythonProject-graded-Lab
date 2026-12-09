@@ -1,85 +1,82 @@
-from validator import parse_datetime
+import math
+import re
+from datetime import datetime
 
-ALLOWED_KEYS = {
-    "flight_id", "origin", "destination", "departure_datetime",
-    "arrival_datetime", "price", "min_price", "sort_by", "order", "limit",
-}
-RECORD_KEYS = {
-    "flight_id", "origin", "destination", "departure_datetime",
-    "arrival_datetime", "price",
-}
+FLIGHT_ID_RE = re.compile(r"[A-Za-z0-9]{2,8}")
+AIRPORT_RE = re.compile(r"[A-Z]{3}")
+DATETIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}")
 
 
-def _is_number(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+def load_airports(path: str) -> set[str]:
+    codes = set()
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if s and not s.startswith("#"):
+                codes.add(s)
+    return codes
 
 
-def _is_valid_query(q) -> bool:
-    if not isinstance(q, dict):
-        return False
-    if any(k not in ALLOWED_KEYS for k in q):
-        return False
-
-    for k in ("flight_id", "origin", "destination"):
-        if k in q and not isinstance(q[k], str):
-            return False
-
-    for k in ("departure_datetime", "arrival_datetime"):
-        if k in q and (not isinstance(q[k], str) or parse_datetime(q[k]) is None):
-            return False
-
-    for k in ("price", "min_price"):
-        if k in q and not _is_number(q[k]):
-            return False
-
-    if "sort_by" in q and (not isinstance(q["sort_by"], str) or q["sort_by"] not in RECORD_KEYS):
-        return False
-
-    if "order" in q:
-        if "sort_by" not in q or q["order"] not in ("asc", "desc"):
-            return False
-
-    if "limit" in q:
-        lim = q["limit"]
-        if not isinstance(lim, int) or isinstance(lim, bool) or lim < 0:
-            return False
-
-    return True
+def parse_datetime(text: str) -> datetime | None:
+    if not DATETIME_RE.fullmatch(text):
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
 
 
-def _matches(rec: dict, q: dict) -> bool:
-    for k in ("flight_id", "origin", "destination"):
-        if k in q and rec[k] != q[k]:
-            return False
-    # Datetimes are zero-padded "YYYY-MM-DD HH:MM", so string comparison works.
-    if "departure_datetime" in q and rec["departure_datetime"] < q["departure_datetime"]:
-        return False
-    if "arrival_datetime" in q and rec["arrival_datetime"] > q["arrival_datetime"]:
-        return False
-    if "price" in q and rec["price"] > q["price"]:
-        return False
-    if "min_price" in q and rec["price"] < q["min_price"]:
-        return False
-    return True
+def _valid_airport(code: str, airports: set[str]) -> bool:
+    return bool(AIRPORT_RE.fullmatch(code)) and code in airports
 
 
-def run_query(db: list[dict], query: dict) -> dict:
-    if not _is_valid_query(query):
-        return {"query": query, "error": "INVALID_QUERY", "matches": []}
+def validate_row(fields: list[str], airports: set[str]) -> str | None:
+    if len(fields) != 6:
+        return "WRONG_FIELD_COUNT"
 
-    matches = [rec for rec in db if _matches(rec, query)]
+    f = [x.strip() for x in fields]
+    if any(x == "" for x in f):
+        return "MISSING_FIELD"
 
-    if "sort_by" in query:
-        reverse = query.get("order", "asc") == "desc"
-        matches = sorted(matches, key=lambda r: r[query["sort_by"]], reverse=reverse)
+    flight_id, origin, destination, dep_text, arr_text, price_text = f
 
-    if "limit" in query:
-        matches = matches[: query["limit"]]
+    if not FLIGHT_ID_RE.fullmatch(flight_id):
+        return "INVALID_FLIGHT_ID"
+    if not _valid_airport(origin, airports):
+        return "INVALID_ORIGIN"
+    if not _valid_airport(destination, airports):
+        return "INVALID_DESTINATION"
+    if origin == destination:
+        return "SAME_ORIGIN_DESTINATION"
 
-    return {"query": query, "matches": matches}
+    dep = parse_datetime(dep_text)
+    if dep is None:
+        return "INVALID_DEPARTURE"
+    arr = parse_datetime(arr_text)
+    if arr is None:
+        return "INVALID_ARRIVAL"
+    if arr <= dep:
+        return "ARRIVAL_NOT_AFTER_DEPARTURE"
+
+    try:
+        price = float(price_text)
+    except ValueError:
+        return "INVALID_PRICE"
+    if not math.isfinite(price):
+        return "INVALID_PRICE"
+    if price <= 0:
+        return "NON_POSITIVE_PRICE"
+
+    return None
 
 
-def run_queries(db: list[dict], queries) -> list[dict]:
-    if isinstance(queries, dict):
-        queries = [queries]
-    return [run_query(db, q) for q in queries]
+def to_record(fields: list[str]) -> dict:
+    f = [x.strip() for x in fields]
+    return {
+        "flight_id": f[0],
+        "origin": f[1],
+        "destination": f[2],
+        "departure_datetime": f[3],
+        "arrival_datetime": f[4],
+        "price": float(f[5]),
+    }
